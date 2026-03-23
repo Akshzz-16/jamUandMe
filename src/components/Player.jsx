@@ -77,7 +77,7 @@ function getCurrentVideoId(player) {
   return player.getVideoData?.()?.video_id || '';
 }
 
-export default function Player({ roomId, onPlayerApi, onVideoEnded }) {
+export default function Player({ roomId, onPlayerApi, onVideoEnded, audioOnly = false }) {
   const playerContainerRef = useRef(null);
   const playerRef = useRef(null);
   const readyRef = useRef(false);
@@ -116,7 +116,7 @@ export default function Player({ roomId, onPlayerApi, onVideoEnded }) {
       markRemoteUpdate();
       try {
         player.stopVideo();
-      } catch (error) {
+      } catch {
         return;
       }
       return;
@@ -211,8 +211,8 @@ export default function Player({ roomId, onPlayerApi, onVideoEnded }) {
     }
 
     playerRef.current = new window.YT.Player(playerContainerRef.current, {
-      height: '360',
-      width: '100%',
+      height: audioOnly ? '1' : '360',
+      width: audioOnly ? '1' : '100%',
       videoId: '',
       playerVars: {
         playsinline: 1,
@@ -251,7 +251,7 @@ export default function Player({ roomId, onPlayerApi, onVideoEnded }) {
       playerRef.current = null;
       readyRef.current = false;
     };
-  }, [apiReady]);
+  }, [apiReady, audioOnly]);
 
   useEffect(() => {
     if (!readyRef.current || !playerRef.current) {
@@ -277,9 +277,9 @@ export default function Player({ roomId, onPlayerApi, onVideoEnded }) {
   }, [playerState.videoId, playerState.isPlaying, serverTimeOffset]);
 
   return (
-    <div className="player-shell">
+    <div className={audioOnly ? 'player-shell player-shell-audio-only' : 'player-shell'}>
       <div className="player-frame" ref={playerContainerRef} />
-      {!playerState.videoId ? (
+      {!audioOnly && !playerState.videoId ? (
         <div className="player-placeholder">
           <p>Queue a track to start the room.</p>
         </div>

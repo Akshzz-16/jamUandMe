@@ -28,7 +28,7 @@ export default function Queue({ items, onReorder, onRemove }) {
       </div>
 
       {items.length === 0 ? (
-        <p className="muted-text">Queue is empty. Add a YouTube link to keep the room moving.</p>
+        <p className="muted-text">Queue is empty. Search for a song or paste a YouTube link.</p>
       ) : (
         <div className="queue-scroll">
           <ol className="queue-list">
@@ -86,7 +86,7 @@ export default function Queue({ items, onReorder, onRemove }) {
                 <span className="queue-index">{index + 1}</span>
                 <div className="queue-item-copy">
                   <p className="queue-item-title">{item.title}</p>
-                  <p className="queue-item-meta">Added by {item.addedBy || 'Unknown'}</p>
+                  <p className="queue-item-meta">{item.artist || 'Unknown artist'}</p>
                 </div>
                 <button
                   type="button"

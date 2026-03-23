@@ -1,5 +1,7 @@
 import React from 'react';
 import {
+  goOffline,
+  goOnline,
   get,
   onDisconnect,
   onValue,
@@ -15,56 +17,9 @@ import Controls from '../components/Controls';
 import Player from '../components/Player';
 import Queue from '../components/Queue';
 import { database, firebaseConfigError, isFirebaseConfigured } from '../firebase';
+import { extractVideoId, fetchTrackMetadata, searchYouTubeTracks } from '../lib/youtube';
 
 const USERNAME_STORAGE_KEY = 'jamtube-username';
-
-function extractVideoId(input) {
-  const trimmedInput = input.trim();
-  if (!trimmedInput) {
-    return '';
-  }
-
-  const directIdMatch = trimmedInput.match(/^[a-zA-Z0-9_-]{11}$/);
-  if (directIdMatch) {
-    return trimmedInput;
-  }
-
-  try {
-    const url = new URL(trimmedInput);
-    const host = url.hostname.replace('www.', '');
-
-    if (host === 'youtu.be') {
-      return url.pathname.slice(1, 12);
-    }
-
-    if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com') {
-      if (url.pathname === '/watch') {
-        return url.searchParams.get('v') || '';
-      }
-
-      if (url.pathname.startsWith('/shorts/') || url.pathname.startsWith('/embed/')) {
-        const [, , videoId] = url.pathname.split('/');
-        return videoId || '';
-      }
-    }
-  } catch (error) {
-    return '';
-  }
-
-  return '';
-}
-
-async function fetchVideoTitle(videoId) {
-  const endpoint = `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`;
-  const response = await fetch(endpoint);
-
-  if (!response.ok) {
-    throw new Error('Unable to fetch video metadata.');
-  }
-
-  const data = await response.json();
-  return data.title;
-}
 
 function sortQueue(queueMap) {
   return Object.entries(queueMap || {})
@@ -96,6 +51,7 @@ function buildQueueMap(queueItems) {
     accumulator[item.id] = {
       videoId: item.videoId,
       title: item.title,
+      artist: item.artist || 'Unknown artist',
       url: item.url,
       createdAt: item.createdAt,
       addedBy: item.addedBy,
@@ -105,6 +61,27 @@ function buildQueueMap(queueItems) {
 
     return accumulator;
   }, {});
+}
+
+function createQueueItem({
+  videoId,
+  title,
+  artist,
+  addedBy,
+  addedByClientId,
+  createdAt = Date.now(),
+  url = '',
+}) {
+  return {
+    id: `${createdAt}-${addedByClientId.slice(0, 6)}`,
+    videoId,
+    title,
+    artist: artist || 'Unknown artist',
+    url: url || `https://www.youtube.com/watch?v=${videoId}`,
+    createdAt,
+    addedBy,
+    addedByClientId,
+  };
 }
 
 function getOrCreateClientId() {
@@ -171,16 +148,19 @@ function extractListenerNames(usersMap) {
 export default function Room() {
   const { id: roomId } = useParams();
   const navigate = useNavigate();
-  const [viewMode, setViewMode] = useState('website');
-  const [showVideo, setShowVideo] = useState(true);
   const [playerState, setPlayerState] = useState(() => createPlayerState());
   const [currentVideoTitle, setCurrentVideoTitle] = useState('');
+  const [currentVideoArtist, setCurrentVideoArtist] = useState('');
   const [queue, setQueue] = useState([]);
   const [userCount, setUserCount] = useState(0);
   const [listenerNames, setListenerNames] = useState([]);
   const [showListenerList, setShowListenerList] = useState(false);
   const [songInput, setSongInput] = useState('');
-  const [loadingSong, setLoadingSong] = useState(false);
+  const [isSearching, setIsSearching] = useState(false);
+  const [isAddingSong, setIsAddingSong] = useState(false);
+  const [searchResults, setSearchResults] = useState([]);
+  const [searchError, setSearchError] = useState('');
+  const [searchNotice, setSearchNotice] = useState('');
   const [feedback, setFeedback] = useState('');
   const [error, setError] = useState('');
   const [roomMissing, setRoomMissing] = useState(false);
@@ -190,6 +170,8 @@ export default function Room() {
   const playerApiRef = useRef(null);
   const listenerPanelRef = useRef(null);
   const clientIdRef = useRef(typeof window === 'undefined' ? 'server' : getOrCreateClientId());
+  const rtdbWarmListenerRef = useRef(() => {});
+  const searchRequestIdRef = useRef(0);
 
   const roomRef = useMemo(() => {
     if (!database || !roomId) {
@@ -198,6 +180,25 @@ export default function Room() {
 
     return ref(database, `rooms/${roomId}`);
   }, [roomId]);
+
+  const queueTitles = useMemo(() => queue.map((item) => item.title).filter(Boolean), [queue]);
+
+  useEffect(() => {
+    if (!database) {
+      return undefined;
+    }
+
+    goOnline(database);
+    const warmPlaylistRef = ref(database, 'playlist');
+    const unsubscribeWarmPlaylist = onValue(warmPlaylistRef, () => {});
+    rtdbWarmListenerRef.current = unsubscribeWarmPlaylist;
+
+    return () => {
+      rtdbWarmListenerRef.current?.();
+      rtdbWarmListenerRef.current = () => {};
+      goOffline(database);
+    };
+  }, [database]);
 
   useEffect(() => {
     if (!currentUsername) {
@@ -236,6 +237,7 @@ export default function Room() {
         setRoomMissing(true);
         setPlayerState(createPlayerState());
         setCurrentVideoTitle('');
+        setCurrentVideoArtist('');
         setQueue([]);
         setUserCount(0);
         setListenerNames([]);
@@ -246,6 +248,7 @@ export default function Room() {
       setRoomMissing(false);
       setPlayerState(normalizePlayerState(value.playerState));
       setCurrentVideoTitle(value.currentVideoTitle || '');
+      setCurrentVideoArtist(value.currentVideoArtist || '');
       setQueue(sortQueue(value.queue));
       const names = extractListenerNames(value.users);
       setListenerNames(names);
@@ -291,7 +294,7 @@ export default function Room() {
           name: currentUsername,
           clientId: clientIdRef.current,
         });
-      } catch (presenceError) {
+      } catch {
         setError('Failed to register room presence.');
       }
     });
@@ -305,6 +308,82 @@ export default function Room() {
       }
     };
   }, [currentUsername, roomId, roomMissing, roomRef]);
+
+  useEffect(() => {
+    if (!roomRef || !database) {
+      return undefined;
+    }
+
+    const keepAliveRef = ref(database, `rooms/${roomId}/keepAlive`);
+
+    const updateKeepAlive = async () => {
+      try {
+        await set(keepAliveRef, serverTimestamp());
+      } catch {
+        // no-op
+      }
+    };
+
+    updateKeepAlive();
+    const intervalId = window.setInterval(updateKeepAlive, 45_000);
+
+    return () => {
+      clearInterval(intervalId);
+    };
+  }, [database, roomId, roomRef]);
+
+  useEffect(() => {
+    const query = songInput.trim();
+    const videoId = extractVideoId(query);
+    const requestId = ++searchRequestIdRef.current;
+
+    setSearchError('');
+    setSearchNotice('');
+
+    if (!query || videoId || query.length < 2) {
+      setIsSearching(false);
+      setSearchResults([]);
+      return undefined;
+    }
+
+    const controller = new AbortController();
+
+    const timeoutId = window.setTimeout(async () => {
+      setIsSearching(true);
+
+      try {
+        const result = await searchYouTubeTracks({
+          query,
+          currentTitle: currentVideoTitle,
+          queueTitles,
+          signal: controller.signal,
+        });
+
+        if (requestId !== searchRequestIdRef.current) {
+          return;
+        }
+
+        setSearchResults(Array.isArray(result.results) ? result.results : []);
+        setSearchNotice(result.warning || '');
+      } catch (searchFailure) {
+        if (controller.signal.aborted || requestId !== searchRequestIdRef.current) {
+          return;
+        }
+
+        setSearchResults([]);
+        setSearchError(searchFailure.message || 'Failed to search for songs.');
+      } finally {
+        if (requestId === searchRequestIdRef.current) {
+          setIsSearching(false);
+        }
+      }
+    }, 320);
+
+    return () => {
+      controller.abort();
+      window.clearTimeout(timeoutId);
+    };
+  }, [songInput, currentVideoTitle, queueTitles]);
 
   const writePlayerState = async (nextState) => {
     if (!roomRef) {
@@ -325,7 +404,7 @@ export default function Room() {
           playerState: nextState,
         };
       });
-    } catch (updateError) {
+    } catch {
       setError('Failed to update playback state.');
     }
   };
@@ -349,7 +428,7 @@ export default function Room() {
           queue: buildQueueMap(reorderedQueue),
         };
       });
-    } catch (reorderError) {
+    } catch {
       setError('Failed to reorder the queue.');
     }
   };
@@ -371,7 +450,7 @@ export default function Room() {
           queue: buildQueueMap(currentQueueItems),
         };
       });
-    } catch (removeError) {
+    } catch {
       setError('Failed to remove the song from the queue.');
     }
   };
@@ -429,79 +508,126 @@ export default function Room() {
           ...currentRoom,
           currentVideoId: nextTrack?.videoId || '',
           currentVideoTitle: nextTrack?.title || '',
+          currentVideoArtist: nextTrack?.artist || '',
           queue: buildQueueMap(remainingQueue),
           playerState: nextTrack
             ? createPlayerState(nextTrack.videoId, true, 0, clientIdRef.current, serverTimestamp())
             : createPlayerState('', false, 0, clientIdRef.current, null),
         };
       });
-    } catch (skipError) {
+    } catch {
       setError('Failed to skip to the next song.');
     }
   };
 
-  const handleAddSong = async (event) => {
-    event.preventDefault();
-
+  const addTrackToRoom = async ({ videoId, title, artist, url = '', addedBy = currentUsername }) => {
     if (!database || !roomRef) {
+      throw new Error('Room is not ready.');
+    }
+
+    const queueItem = createQueueItem({
+      videoId,
+      title,
+      artist,
+      url,
+      addedBy,
+      addedByClientId: clientIdRef.current,
+      createdAt: Date.now(),
+    });
+
+    await runTransaction(roomRef, (currentRoom) => {
+      if (!currentRoom) {
+        return currentRoom;
+      }
+
+      const currentQueue = currentRoom.queue || {};
+      const currentPlayerState = normalizePlayerState(currentRoom.playerState);
+      const hasActiveTrack = Boolean(currentPlayerState.videoId);
+      const hasQueuedTrack = Object.keys(currentQueue).length > 0;
+      const orderedQueueItems = sortQueue(currentQueue);
+
+      if (!hasActiveTrack && !hasQueuedTrack) {
+        return {
+          ...currentRoom,
+          currentVideoId: queueItem.videoId,
+          currentVideoTitle: queueItem.title,
+          currentVideoArtist: queueItem.artist,
+          playerState: createPlayerState(queueItem.videoId, true, 0, clientIdRef.current, serverTimestamp()),
+        };
+      }
+
+      return {
+        ...currentRoom,
+        queue: buildQueueMap([...orderedQueueItems, queueItem]),
+      };
+    });
+
+    return queueItem;
+  };
+
+  const handleSelectSearchSong = async (song) => {
+    if (!song?.videoId) {
       return;
     }
 
-    const videoId = extractVideoId(songInput);
-    if (!videoId) {
-      setError('Paste a valid YouTube link or video ID.');
-      return;
-    }
-
-    setLoadingSong(true);
+    setIsAddingSong(true);
     setError('');
     setFeedback('');
 
     try {
-      const title = await fetchVideoTitle(videoId);
-      const queueItemRef = ref(database, `rooms/${roomId}/queue/${Date.now()}-${clientIdRef.current.slice(0, 6)}`);
-      const queueItem = {
-        id: queueItemRef.key,
-        videoId,
-        title,
-        url: `https://www.youtube.com/watch?v=${videoId}`,
-        createdAt: Date.now(),
-        addedBy: currentUsername,
-        addedByClientId: clientIdRef.current,
-      };
-
-      await runTransaction(roomRef, (currentRoom) => {
-        if (!currentRoom) {
-          return currentRoom;
-        }
-
-        const currentQueue = currentRoom.queue || {};
-        const currentPlayerState = normalizePlayerState(currentRoom.playerState);
-        const hasActiveTrack = Boolean(currentPlayerState.videoId);
-        const hasQueuedTrack = Object.keys(currentQueue).length > 0;
-        const orderedQueueItems = sortQueue(currentQueue);
-
-        if (!hasActiveTrack && !hasQueuedTrack) {
-          return {
-            ...currentRoom,
-            currentVideoId: queueItem.videoId,
-            currentVideoTitle: queueItem.title,
-            playerState: createPlayerState(queueItem.videoId, true, 0, clientIdRef.current, serverTimestamp()),
-          };
-        }
-
-        return {
-          ...currentRoom,
-          queue: buildQueueMap([...orderedQueueItems, queueItem]),
-        };
+      const addedTrack = await addTrackToRoom({
+        videoId: song.videoId,
+        title: song.title,
+        artist: song.artist || 'Unknown artist',
+        url: song.url || `https://www.youtube.com/watch?v=${song.videoId}`,
       });
 
+      setFeedback(`Added "${addedTrack.title}"`);
       setSongInput('');
-      setFeedback(`Added "${title}"`);
-    } catch (addError) {
-      setError('Failed to add song. Check the YouTube link and try again.');
+      setSearchResults([]);
+    } catch {
+      setError('Failed to add the selected song.');
     } finally {
-      setLoadingSong(false);
+      setIsAddingSong(false);
+    }
+  };
+
+  const handleAddFromInput = async (event) => {
+    event.preventDefault();
+
+    const trimmedInput = songInput.trim();
+    const videoId = extractVideoId(trimmedInput);
+
+    if (!videoId) {
+      if (trimmedInput.length < 2) {
+        setSearchError('Type a song name or paste a YouTube link.');
+      } else {
+        setSearchError('Select a result below, or paste a YouTube link to add immediately.');
+      }
+      return;
+    }
+
+    setIsAddingSong(true);
+    setError('');
+    setFeedback('');
+    setSearchError('');
+
+    try {
+      const metadata = await fetchTrackMetadata(videoId);
+      const addedTrack = await addTrackToRoom({
+        videoId,
+        title: metadata.title,
+        artist: metadata.artist,
+        url: `https://www.youtube.com/watch?v=${videoId}`,
+      });
+
+      setFeedback(`Added "${addedTrack.title}"`);
+      setSongInput('');
+      setSearchResults([]);
+    } catch {
+      setError('Failed to add the song.');
+    } finally {
+      setIsAddingSong(false);
     }
   };
 
@@ -510,7 +636,7 @@ export default function Room() {
       await navigator.clipboard.writeText(window.location.href);
       setFeedback('Room link copied.');
       setError('');
-    } catch (copyError) {
+    } catch {
       setError('Failed to copy room link.');
     }
   };
@@ -530,25 +656,15 @@ export default function Room() {
 
     try {
       await remove(roomRef);
+      rtdbWarmListenerRef.current?.();
+      rtdbWarmListenerRef.current = () => {};
+      goOffline(database);
       navigate('/');
-    } catch (removeError) {
+    } catch {
       setError('Failed to end the room.');
       setEndingRoom(false);
     }
   };
-
-  const renderBackgroundPlayer = () => (
-    <div className={showVideo ? 'background-player' : 'background-player background-player-hidden'} aria-hidden="true">
-      <Player
-        roomId={roomId}
-        onPlayerApi={(api) => {
-          playerApiRef.current = api;
-        }}
-        onVideoEnded={handleSkip}
-      />
-      <div className="background-player-scrim" />
-    </div>
-  );
 
   const renderFeedback = () => (
     <>
@@ -578,55 +694,96 @@ export default function Room() {
     </div>
   );
 
-  const renderAddSongPanel = () => (
-    <div className="card surface-section">
-      <div>
-        <p className="eyebrow">Add Tracks</p>
-        <h2>Queue the next song</h2>
-      </div>
-      <form className="add-song-form" onSubmit={handleAddSong}>
-        <span className="form-caption">Paste a YouTube link or video ID and JamTube will line it up for the room.</span>
-        <div className="input-row">
-          <input
-            id="song-url"
-            type="text"
-            placeholder="Paste YouTube link or video ID"
-            value={songInput}
-            onChange={(event) => setSongInput(event.target.value)}
-          />
-          <button className="primary-button" type="submit" disabled={loadingSong}>
-            {loadingSong ? 'Adding...' : 'Add'}
-          </button>
+  const renderAddSongPanel = () => {
+    const isDirectLinkInput = Boolean(extractVideoId(songInput));
+
+    return (
+      <div className="card surface-section add-song-panel">
+        <div>
+          <p className="eyebrow">Add Tracks</p>
+          <h2>Queue the next song</h2>
         </div>
-      </form>
-      {renderFeedback()}
+
+        <form className="add-song-form" onSubmit={handleAddFromInput}>
+          <span className="form-caption">Type to auto-search YouTube, or paste a YouTube link and press Add.</span>
+          <div className="song-input-row">
+            <input
+              id="song-input"
+              type="text"
+              placeholder="Search songs or paste YouTube link"
+              value={songInput}
+              onChange={(event) => {
+                setSongInput(event.target.value);
+                setFeedback('');
+                setError('');
+              }}
+            />
+            <button className="primary-button" type="submit" disabled={isAddingSong || !songInput.trim()}>
+              {isAddingSong ? 'Adding...' : (isDirectLinkInput ? 'Add Song' : 'Add Link')}
+            </button>
+          </div>
+        </form>
+
+        {renderFeedback()}
+        {searchError ? <p className="error-text">{searchError}</p> : null}
+        {searchNotice ? <p className="muted-text">{searchNotice}</p> : null}
+
+        {isSearching ? <p className="song-search-status">Searching YouTube...</p> : null}
+
+        {!isSearching && !isDirectLinkInput && songInput.trim().length >= 2 ? (
+          <div className="song-search-dropdown" role="listbox" aria-label="Song search results">
+            {searchResults.length === 0 ? (
+              <p className="song-search-empty">No songs found for this search.</p>
+            ) : (
+              <ul className="song-search-results">
+                {searchResults.map((result) => (
+                  <li key={result.videoId} className="song-search-result-item">
+                    <div className="song-search-result-copy">
+                      <p className="song-search-result-title">{result.title}</p>
+                      <p className="song-search-result-meta">{result.artist || 'Unknown artist'}</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="song-search-add"
+                      onClick={() => handleSelectSearchSong(result)}
+                      disabled={isAddingSong}
+                    >
+                      Add
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
+    const renderNowPlayingText = (fallbackTitle) => (
+    <div className="now-playing">
+      <p className="eyebrow">Now playing</p>
+      <h2>{currentVideoTitle || fallbackTitle}</h2>
+      <p className="now-playing-artist">{currentVideoTitle ? (currentVideoArtist || 'Unknown artist') : 'Add a song to start playback.'}</p>
+      <p className="room-subtitle">Shared playback stays aligned for everyone in the room, including late joiners.</p>
     </div>
   );
 
-  const renderTopBar = () => (
-    <div className="mode-toggle-container room-toolbar">
-      <button
-        className={viewMode === 'website' ? 'primary-button mode-button' : 'secondary-button mode-button'}
-        onClick={() => setViewMode('website')}
-      >
-        Website View
-      </button>
-      <button
-        className={viewMode === 'app' ? 'primary-button mode-button' : 'secondary-button mode-button'}
-        onClick={() => setViewMode('app')}
-      >
-        Mobile App View
-      </button>
-      <button className={showVideo ? 'primary-button mode-button' : 'secondary-button mode-button'} onClick={() => setShowVideo((current) => !current)}>
-        {showVideo ? 'Hide Video' : 'Show Video'}
-      </button>
+  const renderHiddenPlayer = () => (
+    <div className="audio-player-hidden" aria-hidden="true">
+      <Player
+        roomId={roomId}
+        audioOnly
+        onPlayerApi={(api) => {
+          playerApiRef.current = api;
+        }}
+        onVideoEnded={handleSkip}
+      />
     </div>
   );
 
-  const renderWebsiteMode = () => (
+  const renderRoomLayout = () => (
     <div className="website-mode-stage">
-      {renderBackgroundPlayer()}
-
       <div className="website-mode-layout room-shell">
         <section className="room-header">
           <div className="room-title-stack">
@@ -650,20 +807,16 @@ export default function Room() {
         <section className="room-grid">
           <div className="left-column">
             <div className="card surface-section feature-panel">
-              <div className="now-playing">
-                <p className="eyebrow">Now playing</p>
-                <h2>{currentVideoTitle || 'Ready to Jam'}</h2>
-                <p className="room-subtitle">
-                  Shared playback stays aligned for everyone in the room, including late joiners.
-                </p>
+              <div className="feature-panel-main">
+                {renderNowPlayingText('Ready to Jam')}
+                <Controls
+                  hasVideo={Boolean(playerState.videoId)}
+                  isPlaying={Boolean(playerState.isPlaying)}
+                  onPlay={handlePlay}
+                  onPause={handlePause}
+                  onSkip={handleSkip}
+                />
               </div>
-              <Controls
-                hasVideo={Boolean(playerState.videoId)}
-                isPlaying={Boolean(playerState.isPlaying)}
-                onPlay={handlePlay}
-                onPause={handlePause}
-                onSkip={handleSkip}
-              />
             </div>
           </div>
 
@@ -676,49 +829,7 @@ export default function Room() {
     </div>
   );
 
-  const renderAppMode = () => (
-    <div className="app-mode-stage">
-      {renderBackgroundPlayer()}
-
-      <div className="app-mode-layout">
-        <section className="card app-header">
-          <div className="app-room-meta">
-            <p className="eyebrow">Room</p>
-            <h2>{roomId}</h2>
-            <div className="room-id-line">
-              <span className="status-pill">{currentUsername}</span>
-              {renderListenerToggle()}
-            </div>
-          </div>
-        </section>
-
-        <section className="card app-now-playing">
-          <p className="eyebrow">Current song</p>
-          <h2>{currentVideoTitle || 'Silence for now'}</h2>
-          <p className="room-subtitle">The video keeps playing behind the interface while the room controls stay in front.</p>
-        </section>
-
-        <section className="card surface-section">
-          <div>
-            <p className="eyebrow">Controls</p>
-            <h2>Session playback</h2>
-          </div>
-          <Controls
-            hasVideo={Boolean(playerState.videoId)}
-            isPlaying={Boolean(playerState.isPlaying)}
-            onPlay={handlePlay}
-            onPause={handlePause}
-            onSkip={handleSkip}
-          />
-        </section>
-
-        {renderAddSongPanel()}
-        <Queue items={queue} onReorder={handleReorderQueue} onRemove={handleRemoveQueueItem} />
-      </div>
-    </div>
-  );
-
-  if (!isFirebaseConfigured) {
+    if (!isFirebaseConfigured) {
     return (
       <main className="page-shell">
         <section className="card">
@@ -761,8 +872,10 @@ export default function Room() {
 
   return (
     <main className="page-shell">
-      {renderTopBar()}
-      <div className="room-layout">{viewMode === 'app' ? renderAppMode() : renderWebsiteMode()}</div>
+      {renderHiddenPlayer()}
+      <div className="room-layout">{renderRoomLayout()}</div>
     </main>
   );
 }
+
+
