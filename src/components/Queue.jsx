@@ -87,6 +87,7 @@ export default function Queue({ items, onReorder, onRemove }) {
                 <div className="queue-item-copy">
                   <p className="queue-item-title">{item.title}</p>
                   <p className="queue-item-meta">{item.artist || 'Unknown artist'}</p>
+                  {item.addedBy ? <p className="queue-item-added-by">Added by {item.addedBy}</p> : null}
                 </div>
                 <button
                   type="button"

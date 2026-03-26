@@ -100,13 +100,14 @@ function getOrCreateClientId() {
   return generatedId;
 }
 
-function createPlayerState(videoId = '', isPlaying = false, seekOffset = 0, updatedBy = '', startedAt = null) {
+function createPlayerState(videoId = '', isPlaying = false, seekOffset = 0, updatedBy = '', startedAt = null, ended = false) {
   return {
     videoId,
     isPlaying,
     startedAt,
     seekOffset,
     updatedBy,
+    ended,
   };
 }
 
@@ -121,6 +122,7 @@ function normalizePlayerState(value) {
     startedAt: typeof value.startedAt === 'number' ? value.startedAt : null,
     seekOffset: Number(value.seekOffset) || 0,
     updatedBy: value.updatedBy || '',
+    ended: Boolean(value.ended),
   };
 }
 
@@ -155,6 +157,12 @@ export default function Room() {
   const [userCount, setUserCount] = useState(0);
   const [listenerNames, setListenerNames] = useState([]);
   const [showListenerList, setShowListenerList] = useState(false);
+  const [roomHostClientId, setRoomHostClientId] = useState('');
+  const [usernameInput, setUsernameInput] = useState(() => (window.sessionStorage.getItem(USERNAME_STORAGE_KEY) || '').trim());
+  const [feedbackFading, setFeedbackFading] = useState(false);
+  const [shouldRenderFeedback, setShouldRenderFeedback] = useState(false);
+  const [shouldRenderSearchDropdown, setShouldRenderSearchDropdown] = useState(false);
+  const [isSearchDropdownVisible, setIsSearchDropdownVisible] = useState(false);
   const [songInput, setSongInput] = useState('');
   const [isSearching, setIsSearching] = useState(false);
   const [isAddingSong, setIsAddingSong] = useState(false);
@@ -165,13 +173,20 @@ export default function Room() {
   const [error, setError] = useState('');
   const [roomMissing, setRoomMissing] = useState(false);
   const [endingRoom, setEndingRoom] = useState(false);
-  const [currentUsername] = useState(() => (window.sessionStorage.getItem(USERNAME_STORAGE_KEY) || '').trim());
+  const [roomLinkCopied, setRoomLinkCopied] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [currentUsername, setCurrentUsername] = useState(() => (window.sessionStorage.getItem(USERNAME_STORAGE_KEY) || '').trim());
   const presenceRef = useRef(null);
   const playerApiRef = useRef(null);
   const listenerPanelRef = useRef(null);
   const clientIdRef = useRef(typeof window === 'undefined' ? 'server' : getOrCreateClientId());
   const rtdbWarmListenerRef = useRef(() => {});
   const searchRequestIdRef = useRef(0);
+  const feedbackTimeoutRef = useRef(null);
+  const feedbackFadeTimeoutRef = useRef(null);
+  const feedbackCollapseTimeoutRef = useRef(null);
+  const searchDropdownTimeoutRef = useRef(null);
+  const roomLinkCopiedTimeoutRef = useRef(null);
 
   const roomRef = useMemo(() => {
     if (!database || !roomId) {
@@ -182,29 +197,98 @@ export default function Room() {
   }, [roomId]);
 
   const queueTitles = useMemo(() => queue.map((item) => item.title).filter(Boolean), [queue]);
+  const isDirectLinkInput = Boolean(extractVideoId(songInput));
+  const showSearchDropdown = !isSearching && !isDirectLinkInput && songInput.trim().length >= 2;
 
   useEffect(() => {
-    if (!database) {
+    if (feedbackTimeoutRef.current) {
+      window.clearTimeout(feedbackTimeoutRef.current);
+      feedbackTimeoutRef.current = null;
+    }
+    if (feedbackFadeTimeoutRef.current) {
+      window.clearTimeout(feedbackFadeTimeoutRef.current);
+      feedbackFadeTimeoutRef.current = null;
+    }
+    if (feedbackCollapseTimeoutRef.current) {
+      window.clearTimeout(feedbackCollapseTimeoutRef.current);
+      feedbackCollapseTimeoutRef.current = null;
+    }
+
+    if (!feedback) {
+      setFeedbackFading(false);
+      if (shouldRenderFeedback) {
+        feedbackCollapseTimeoutRef.current = window.setTimeout(() => {
+          setShouldRenderFeedback(false);
+          feedbackCollapseTimeoutRef.current = null;
+        }, 220);
+      }
       return undefined;
     }
 
-    goOnline(database);
-    const warmPlaylistRef = ref(database, 'playlist');
-    const unsubscribeWarmPlaylist = onValue(warmPlaylistRef, () => {});
-    rtdbWarmListenerRef.current = unsubscribeWarmPlaylist;
+    setShouldRenderFeedback(true);
+    setFeedbackFading(false);
+    feedbackFadeTimeoutRef.current = window.setTimeout(() => {
+      setFeedbackFading(true);
+      feedbackFadeTimeoutRef.current = null;
+    }, 2400);
+    feedbackTimeoutRef.current = window.setTimeout(() => {
+      setFeedback('');
+      feedbackTimeoutRef.current = null;
+    }, 3200);
 
     return () => {
-      rtdbWarmListenerRef.current?.();
-      rtdbWarmListenerRef.current = () => {};
-      goOffline(database);
+      if (feedbackTimeoutRef.current) {
+        window.clearTimeout(feedbackTimeoutRef.current);
+        feedbackTimeoutRef.current = null;
+      }
+      if (feedbackFadeTimeoutRef.current) {
+        window.clearTimeout(feedbackFadeTimeoutRef.current);
+        feedbackFadeTimeoutRef.current = null;
+      }
+      if (feedbackCollapseTimeoutRef.current) {
+        window.clearTimeout(feedbackCollapseTimeoutRef.current);
+        feedbackCollapseTimeoutRef.current = null;
+      }
     };
-  }, [database]);
+  }, [feedback, shouldRenderFeedback]);
 
   useEffect(() => {
-    if (!currentUsername) {
-      navigate('/');
+    return () => {
+      if (roomLinkCopiedTimeoutRef.current) {
+        window.clearTimeout(roomLinkCopiedTimeoutRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (searchDropdownTimeoutRef.current) {
+      window.clearTimeout(searchDropdownTimeoutRef.current);
+      searchDropdownTimeoutRef.current = null;
     }
-  }, [currentUsername, navigate]);
+
+    if (showSearchDropdown) {
+      setShouldRenderSearchDropdown(true);
+      window.requestAnimationFrame(() => {
+        setIsSearchDropdownVisible(true);
+      });
+      return undefined;
+    }
+
+    setIsSearchDropdownVisible(false);
+    if (shouldRenderSearchDropdown) {
+      searchDropdownTimeoutRef.current = window.setTimeout(() => {
+        setShouldRenderSearchDropdown(false);
+        searchDropdownTimeoutRef.current = null;
+      }, 220);
+    }
+
+    return () => {
+      if (searchDropdownTimeoutRef.current) {
+        window.clearTimeout(searchDropdownTimeoutRef.current);
+        searchDropdownTimeoutRef.current = null;
+      }
+    };
+  }, [showSearchDropdown, shouldRenderSearchDropdown]);
 
   useEffect(() => {
     const handleClickOutside = (event) => {
@@ -253,6 +337,7 @@ export default function Room() {
       const names = extractListenerNames(value.users);
       setListenerNames(names);
       setUserCount(names.length);
+      setRoomHostClientId(value.hostClientId || '');
     });
 
     return () => {
@@ -281,13 +366,9 @@ export default function Room() {
         }
 
         const roomValue = roomSnapshot.val();
-        const isHost = roomValue.hostClientId === clientIdRef.current;
         presenceRef.current = stableUserRef;
 
         await onDisconnect(stableUserRef).remove();
-        if (isHost) {
-          await onDisconnect(roomRef).remove();
-        }
 
         await set(stableUserRef, {
           joinedAt: Date.now(),
@@ -471,6 +552,7 @@ export default function Room() {
       startedAt: serverTimestamp(),
       seekOffset: getPlayerTime(),
       updatedBy: clientIdRef.current,
+      ended: false,
     });
   };
 
@@ -485,7 +567,79 @@ export default function Room() {
       startedAt: null,
       seekOffset: getPlayerTime(),
       updatedBy: clientIdRef.current,
+      ended: false,
     });
+  };
+
+  const handleReplay = async () => {
+    if (!playerState.videoId) {
+      return;
+    }
+
+    await writePlayerState({
+      videoId: playerState.videoId,
+      isPlaying: true,
+      startedAt: serverTimestamp(),
+      seekOffset: 0,
+      updatedBy: clientIdRef.current,
+      ended: false,
+    });
+  };
+
+  const handleToggleMute = () => {
+    const nextMuted = !isMuted;
+
+    if (nextMuted) {
+      playerApiRef.current?.mute?.();
+      setIsMuted(true);
+      return;
+    }
+
+    playerApiRef.current?.unMute?.();
+    playerApiRef.current?.syncToRoom?.();
+    setIsMuted(false);
+  };
+
+  const handleTrackEnded = async () => {
+    if (!roomRef) {
+      return;
+    }
+
+    setError('');
+
+    try {
+      await runTransaction(roomRef, (currentRoom) => {
+        if (!currentRoom) {
+          return currentRoom;
+        }
+
+        const queueItems = sortQueue(currentRoom.queue);
+        const [nextTrack, ...remainingQueue] = queueItems;
+        const currentPlayerState = normalizePlayerState(currentRoom.playerState);
+
+        if (nextTrack) {
+          return {
+            ...currentRoom,
+            currentVideoId: nextTrack.videoId,
+            currentVideoTitle: nextTrack.title || '',
+            currentVideoArtist: nextTrack.artist || '',
+            queue: buildQueueMap(remainingQueue),
+            playerState: createPlayerState(nextTrack.videoId, true, 0, clientIdRef.current, serverTimestamp(), false),
+          };
+        }
+
+        if (!currentPlayerState.videoId) {
+          return currentRoom;
+        }
+
+        return {
+          ...currentRoom,
+          playerState: createPlayerState(currentPlayerState.videoId, false, 0, clientIdRef.current, null, true),
+        };
+      });
+    } catch {
+      setError('Failed to update playback state.');
+    }
   };
 
   const handleSkip = async () => {
@@ -511,8 +665,8 @@ export default function Room() {
           currentVideoArtist: nextTrack?.artist || '',
           queue: buildQueueMap(remainingQueue),
           playerState: nextTrack
-            ? createPlayerState(nextTrack.videoId, true, 0, clientIdRef.current, serverTimestamp())
-            : createPlayerState('', false, 0, clientIdRef.current, null),
+            ? createPlayerState(nextTrack.videoId, true, 0, clientIdRef.current, serverTimestamp(), false)
+            : createPlayerState('', false, 0, clientIdRef.current, null, false),
         };
       });
     } catch {
@@ -546,13 +700,13 @@ export default function Room() {
       const hasQueuedTrack = Object.keys(currentQueue).length > 0;
       const orderedQueueItems = sortQueue(currentQueue);
 
-      if (!hasActiveTrack && !hasQueuedTrack) {
+      if ((!hasActiveTrack && !hasQueuedTrack) || (currentPlayerState.ended && !hasQueuedTrack)) {
         return {
           ...currentRoom,
           currentVideoId: queueItem.videoId,
           currentVideoTitle: queueItem.title,
           currentVideoArtist: queueItem.artist,
-          playerState: createPlayerState(queueItem.videoId, true, 0, clientIdRef.current, serverTimestamp()),
+          playerState: createPlayerState(queueItem.videoId, true, 0, clientIdRef.current, serverTimestamp(), false),
         };
       }
 
@@ -634,11 +788,50 @@ export default function Room() {
   const handleCopyRoomLink = async () => {
     try {
       await navigator.clipboard.writeText(window.location.href);
-      setFeedback('Room link copied.');
+      if (roomLinkCopiedTimeoutRef.current) {
+        window.clearTimeout(roomLinkCopiedTimeoutRef.current);
+      }
+      setRoomLinkCopied(true);
+      roomLinkCopiedTimeoutRef.current = window.setTimeout(() => {
+        setRoomLinkCopied(false);
+        roomLinkCopiedTimeoutRef.current = null;
+      }, 1800);
       setError('');
     } catch {
       setError('Failed to copy room link.');
     }
+  };
+
+  const handleJoinRoomFromLink = (event) => {
+    event.preventDefault();
+
+    const normalizedUsername = usernameInput.trim().replace(/\s+/g, ' ').slice(0, 24);
+    if (!normalizedUsername) {
+      setError('Enter a username first.');
+      return;
+    }
+
+    window.sessionStorage.setItem(USERNAME_STORAGE_KEY, normalizedUsername);
+    setCurrentUsername(normalizedUsername);
+    setError('');
+  };
+
+  const handleLeaveRoom = async () => {
+    const confirmed = window.confirm('Leave this room?');
+    if (!confirmed) {
+      return;
+    }
+
+    try {
+      if (presenceRef.current) {
+        await remove(presenceRef.current);
+        presenceRef.current = null;
+      }
+    } catch {
+      // no-op
+    }
+
+    navigate('/');
   };
 
   const handleEndRoom = async () => {
@@ -669,7 +862,11 @@ export default function Room() {
   const renderFeedback = () => (
     <>
       {error ? <p className="error-text">{error}</p> : null}
-      {!error && feedback ? <p className="success-text">{feedback}</p> : null}
+      {shouldRenderFeedback ? (
+        <div className={`feedback-slot${feedback ? ' feedback-slot-visible' : ''}${feedbackFading ? ' feedback-slot-fade' : ''}`}>
+          {!error && feedback ? <p className={`success-text${feedbackFading ? ' success-text-fade' : ''}`}>{feedback}</p> : null}
+        </div>
+      ) : null}
     </>
   );
 
@@ -694,80 +891,84 @@ export default function Room() {
     </div>
   );
 
-  const renderAddSongPanel = () => {
-    const isDirectLinkInput = Boolean(extractVideoId(songInput));
+  const renderSearchDropdown = () => (
+    <div className={`song-search-dropdown song-search-dropdown-overlay${isSearchDropdownVisible ? ' song-search-dropdown-visible' : ''}`} role="listbox" aria-label="Song search results">
+      {searchResults.length === 0 ? (
+        <p className="song-search-empty">No songs found for this search.</p>
+      ) : (
+        <ul className="song-search-results">
+          {searchResults.map((result) => (
+            <li key={result.videoId} className="song-search-result-item">
+              <div className="song-search-result-copy">
+                <p className="song-search-result-title">{result.title}</p>
+                <p className="song-search-result-meta">{result.artist || 'Unknown artist'}</p>
+              </div>
+              <button
+                type="button"
+                className="song-search-add"
+                onClick={() => handleSelectSearchSong(result)}
+                disabled={isAddingSong}
+              >
+                Add
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+
+  const renderAddSongPanel = () => (
+    <div className="card surface-section add-song-panel">
+      <div>
+        <p className="eyebrow">Add Tracks</p>
+        <h2>Queue the next song</h2>
+      </div>
+
+      <form className="add-song-form" onSubmit={handleAddFromInput}>
+        <span className="form-caption">Type to auto-search YouTube, or paste a YouTube link and press Add.</span>
+        <div className="song-input-row">
+          <input
+            id="song-input"
+            type="text"
+            placeholder="Search songs or paste YouTube link"
+            value={songInput}
+            onChange={(event) => {
+              setSongInput(event.target.value);
+              setFeedback('');
+              setError('');
+            }}
+          />
+          <button className="primary-button" type="submit" disabled={isAddingSong || !songInput.trim()}>
+            {isAddingSong ? 'Adding...' : (isDirectLinkInput ? 'Add Song' : 'Add Link')}
+          </button>
+        </div>
+      </form>
+
+      {renderFeedback()}
+      {searchError ? <p className="error-text">{searchError}</p> : null}
+      {searchNotice ? <p className="muted-text">{searchNotice}</p> : null}
+      {isSearching ? <p className="song-search-status">Searching YouTube...</p> : null}
+    </div>
+  );
+
+    const renderNowPlayingText = (fallbackTitle) => {
+    const showEndedState = Boolean(playerState.ended) && queue.length === 0;
+    const hasStartedPlayback = Boolean(currentVideoTitle || playerState.videoId);
 
     return (
-      <div className="card surface-section add-song-panel">
-        <div>
-          <p className="eyebrow">Add Tracks</p>
-          <h2>Queue the next song</h2>
-        </div>
-
-        <form className="add-song-form" onSubmit={handleAddFromInput}>
-          <span className="form-caption">Type to auto-search YouTube, or paste a YouTube link and press Add.</span>
-          <div className="song-input-row">
-            <input
-              id="song-input"
-              type="text"
-              placeholder="Search songs or paste YouTube link"
-              value={songInput}
-              onChange={(event) => {
-                setSongInput(event.target.value);
-                setFeedback('');
-                setError('');
-              }}
-            />
-            <button className="primary-button" type="submit" disabled={isAddingSong || !songInput.trim()}>
-              {isAddingSong ? 'Adding...' : (isDirectLinkInput ? 'Add Song' : 'Add Link')}
-            </button>
-          </div>
-        </form>
-
-        {renderFeedback()}
-        {searchError ? <p className="error-text">{searchError}</p> : null}
-        {searchNotice ? <p className="muted-text">{searchNotice}</p> : null}
-
-        {isSearching ? <p className="song-search-status">Searching YouTube...</p> : null}
-
-        {!isSearching && !isDirectLinkInput && songInput.trim().length >= 2 ? (
-          <div className="song-search-dropdown" role="listbox" aria-label="Song search results">
-            {searchResults.length === 0 ? (
-              <p className="song-search-empty">No songs found for this search.</p>
-            ) : (
-              <ul className="song-search-results">
-                {searchResults.map((result) => (
-                  <li key={result.videoId} className="song-search-result-item">
-                    <div className="song-search-result-copy">
-                      <p className="song-search-result-title">{result.title}</p>
-                      <p className="song-search-result-meta">{result.artist || 'Unknown artist'}</p>
-                    </div>
-                    <button
-                      type="button"
-                      className="song-search-add"
-                      onClick={() => handleSelectSearchSong(result)}
-                      disabled={isAddingSong}
-                    >
-                      Add
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        ) : null}
+      <div className="now-playing">
+        <p className="eyebrow">Now playing</p>
+        <h2>{showEndedState ? 'Song ended' : (currentVideoTitle || fallbackTitle)}</h2>
+        <p className="now-playing-artist">
+          {showEndedState
+            ? 'Nothing in queue to cook'
+            : (currentVideoTitle ? (currentVideoArtist || 'Unknown artist') : 'Add a song to start playback.')}
+        </p>
+        {!hasStartedPlayback ? <p className="room-subtitle">Shared playback stays aligned for everyone in the room, including late joiners.</p> : null}
       </div>
     );
   };
-
-    const renderNowPlayingText = (fallbackTitle) => (
-    <div className="now-playing">
-      <p className="eyebrow">Now playing</p>
-      <h2>{currentVideoTitle || fallbackTitle}</h2>
-      <p className="now-playing-artist">{currentVideoTitle ? (currentVideoArtist || 'Unknown artist') : 'Add a song to start playback.'}</p>
-      <p className="room-subtitle">Shared playback stays aligned for everyone in the room, including late joiners.</p>
-    </div>
-  );
 
   const renderHiddenPlayer = () => (
     <div className="audio-player-hidden" aria-hidden="true">
@@ -777,7 +978,7 @@ export default function Room() {
         onPlayerApi={(api) => {
           playerApiRef.current = api;
         }}
-        onVideoEnded={handleSkip}
+        onVideoEnded={handleTrackEnded}
       />
     </div>
   );
@@ -795,12 +996,17 @@ export default function Room() {
             </div>
           </div>
           <div className="room-header-actions">
-            <button className="secondary-button" onClick={handleCopyRoomLink}>
-              Copy Room Link
+            <button className={`secondary-button${roomLinkCopied ? ' secondary-button-copied' : ''}`} onClick={handleCopyRoomLink}>
+              {roomLinkCopied ? '✓ Copied' : 'Copy Room Link'}
             </button>
-            <button className="secondary-button danger-button" onClick={handleEndRoom} disabled={endingRoom}>
-              {endingRoom ? 'Ending...' : 'End Room'}
+            <button className="secondary-button" onClick={handleLeaveRoom}>
+              Leave Room
             </button>
+            {roomHostClientId === clientIdRef.current ? (
+              <button className="secondary-button danger-button" onClick={handleEndRoom} disabled={endingRoom}>
+                {endingRoom ? 'Ending...' : 'End Room'}
+              </button>
+            ) : null}
           </div>
         </section>
 
@@ -812,8 +1018,12 @@ export default function Room() {
                 <Controls
                   hasVideo={Boolean(playerState.videoId)}
                   isPlaying={Boolean(playerState.isPlaying)}
+                  isMuted={isMuted}
+                  canReplay={Boolean(playerState.ended) && queue.length === 0}
                   onPlay={handlePlay}
                   onPause={handlePause}
+                  onReplay={handleReplay}
+                  onToggleMute={handleToggleMute}
                   onSkip={handleSkip}
                 />
               </div>
@@ -822,7 +1032,10 @@ export default function Room() {
 
           <div className="right-column">
             {renderAddSongPanel()}
-            <Queue items={queue} onReorder={handleReorderQueue} onRemove={handleRemoveQueueItem} />
+            <div className="queue-stack">
+              {shouldRenderSearchDropdown ? renderSearchDropdown() : null}
+              <Queue items={queue} onReorder={handleReorderQueue} onRemove={handleRemoveQueueItem} />
+            </div>
           </div>
         </section>
       </div>
@@ -869,6 +1082,32 @@ export default function Room() {
       </main>
     );
   }
+
+  if (!currentUsername) {
+    return (
+      <main className="page-shell">
+        <section className="card">
+          <h1>Join Room</h1>
+          <p className="muted-text">Enter a username to join room {roomId}.</p>
+          <form className="add-song-form" onSubmit={handleJoinRoomFromLink}>
+            <input
+              type="text"
+              maxLength={24}
+              placeholder="Choose a username"
+              value={usernameInput}
+              onChange={(event) => {
+                setUsernameInput(event.target.value);
+                setError('');
+              }}
+            />
+            {error ? <p className="error-text">{error}</p> : null}
+            <button className="primary-button" type="submit">Join Room</button>
+          </form>
+        </section>
+      </main>
+    );
+  }
+
 
   return (
     <main className="page-shell">
