@@ -48,6 +48,7 @@ function normalizePlayerState(value) {
       startedAt: null,
       seekOffset: 0,
       updatedBy: '',
+      ended: false,
     };
   }
 
@@ -57,6 +58,7 @@ function normalizePlayerState(value) {
     startedAt: typeof value.startedAt === 'number' ? value.startedAt : null,
     seekOffset: Number(value.seekOffset) || 0,
     updatedBy: value.updatedBy || '',
+    ended: Boolean(value.ended),
   };
 }
 
@@ -144,6 +146,14 @@ export default function Player({ roomId, onPlayerApi, onVideoEnded, audioOnly = 
       return;
     }
 
+    if (nextState.ended) {
+      player.cueVideoById({
+        videoId: nextState.videoId,
+        startSeconds: 0,
+      });
+      return;
+    }
+
     if (Math.abs(currentTime - desiredTime) > DRIFT_TOLERANCE_SECONDS) {
       player.seekTo(desiredTime, true);
     }
@@ -217,6 +227,7 @@ export default function Player({ roomId, onPlayerApi, onVideoEnded, audioOnly = 
       playerVars: {
         playsinline: 1,
         rel: 0,
+        origin: window.location.origin,
       },
       events: {
         onReady: () => {
@@ -224,6 +235,10 @@ export default function Player({ roomId, onPlayerApi, onVideoEnded, audioOnly = 
           onPlayerApiRef.current?.({
             getCurrentTime: () => playerRef.current?.getCurrentTime?.() || 0,
             getVideoId: () => getCurrentVideoId(playerRef.current),
+            mute: () => playerRef.current?.mute?.(),
+            unMute: () => playerRef.current?.unMute?.(),
+            isMuted: () => Boolean(playerRef.current?.isMuted?.()),
+            syncToRoom: () => syncPlayer(playerStateRef.current),
           });
           syncPlayer(playerStateRef.current);
         },

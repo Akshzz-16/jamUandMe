@@ -38,6 +38,7 @@ function createEmptyRoomPayload(hostClientId, hostName) {
       startedAt: null,
       seekOffset: 0,
       updatedBy: '',
+      ended: false,
     },
   };
 }
