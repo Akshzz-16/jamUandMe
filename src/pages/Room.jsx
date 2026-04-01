@@ -12,7 +12,7 @@ import {
   set,
 } from 'firebase/database';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import Controls from '../components/Controls';
 import Player from '../components/Player';
 import Queue from '../components/Queue';
@@ -147,9 +147,14 @@ function extractListenerNames(usersMap) {
     .sort((left, right) => left.localeCompare(right));
 }
 
+function normalizeUsername(value) {
+  return value.trim().replace(/\s+/g, ' ').slice(0, 24);
+}
+
 export default function Room() {
   const { id: roomId } = useParams();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const [playerState, setPlayerState] = useState(() => createPlayerState());
   const [currentVideoTitle, setCurrentVideoTitle] = useState('');
   const [currentVideoArtist, setCurrentVideoArtist] = useState('');
@@ -170,7 +175,9 @@ export default function Room() {
   const [searchError, setSearchError] = useState('');
   const [searchNotice, setSearchNotice] = useState('');
   const [feedback, setFeedback] = useState('');
+  const [manualStartNotice, setManualStartNotice] = useState('');
   const [error, setError] = useState('');
+  const [roomResolved, setRoomResolved] = useState(false);
   const [roomMissing, setRoomMissing] = useState(false);
   const [endingRoom, setEndingRoom] = useState(false);
   const [roomLinkCopied, setRoomLinkCopied] = useState(false);
@@ -187,6 +194,9 @@ export default function Room() {
   const feedbackCollapseTimeoutRef = useRef(null);
   const searchDropdownTimeoutRef = useRef(null);
   const roomLinkCopiedTimeoutRef = useRef(null);
+  const manualStartNoticeTimeoutRef = useRef(null);
+  const processedBridgeRequestRef = useRef('');
+  const processedForcePlayRef = useRef('');
 
   const roomRef = useMemo(() => {
     if (!database || !roomId) {
@@ -197,6 +207,23 @@ export default function Room() {
   }, [roomId]);
 
   const queueTitles = useMemo(() => queue.map((item) => item.title).filter(Boolean), [queue]);
+  const bridgeUsername = useMemo(() => normalizeUsername(searchParams.get('u') || ''), [searchParams]);
+  const bridgeTrack = useMemo(() => {
+    const videoId = searchParams.get('addV')?.trim() || '';
+    const title = searchParams.get('addT')?.trim() || '';
+
+    if (!videoId || !title) {
+      return null;
+    }
+
+    return {
+      videoId,
+      title,
+      artist: '',
+      url: `https://www.youtube.com/watch?v=${videoId}`,
+    };
+  }, [searchParams]);
+  const bridgeRequestId = searchParams.get('req') || '';
   const isDirectLinkInput = Boolean(extractVideoId(songInput));
   const showSearchDropdown = !isSearching && !isDirectLinkInput && songInput.trim().length >= 2;
 
@@ -257,8 +284,23 @@ export default function Room() {
       if (roomLinkCopiedTimeoutRef.current) {
         window.clearTimeout(roomLinkCopiedTimeoutRef.current);
       }
+
+      if (manualStartNoticeTimeoutRef.current) {
+        window.clearTimeout(manualStartNoticeTimeoutRef.current);
+      }
     };
   }, []);
+
+  useEffect(() => {
+    if (!bridgeUsername || bridgeUsername === currentUsername) {
+      return;
+    }
+
+    window.sessionStorage.setItem(USERNAME_STORAGE_KEY, bridgeUsername);
+    setCurrentUsername(bridgeUsername);
+    setUsernameInput(bridgeUsername);
+    setError('');
+  }, [bridgeUsername, currentUsername]);
 
   useEffect(() => {
     if (searchDropdownTimeoutRef.current) {
@@ -315,8 +357,10 @@ export default function Room() {
     }
 
     setError('');
+    setRoomResolved(false);
 
     const unsubscribeRoom = onValue(roomRef, (snapshot) => {
+      setRoomResolved(true);
       if (!snapshot.exists()) {
         setRoomMissing(true);
         setPlayerState(createPlayerState());
@@ -346,7 +390,7 @@ export default function Room() {
   }, [roomRef]);
 
   useEffect(() => {
-    if (!database || !roomId || !roomRef || roomMissing || !currentUsername) {
+    if (!database || !roomId || !roomRef || !roomResolved || roomMissing || !currentUsername) {
       return undefined;
     }
 
@@ -388,10 +432,10 @@ export default function Room() {
         presenceRef.current = null;
       }
     };
-  }, [currentUsername, roomId, roomMissing, roomRef]);
+  }, [currentUsername, roomId, roomMissing, roomRef, roomResolved]);
 
   useEffect(() => {
-    if (!roomRef || !database) {
+    if (!roomRef || !database || !roomResolved || roomMissing) {
       return undefined;
     }
 
@@ -411,7 +455,7 @@ export default function Room() {
     return () => {
       clearInterval(intervalId);
     };
-  }, [database, roomId, roomRef]);
+  }, [database, roomId, roomMissing, roomRef, roomResolved]);
 
   useEffect(() => {
     const query = songInput.trim();
@@ -674,6 +718,65 @@ export default function Room() {
     }
   };
 
+  const forcePlayCurrentTrack = () => {
+    if (!playerState.videoId) {
+      return;
+    }
+
+    try {
+      playerApiRef.current?.syncToRoom?.();
+      playerApiRef.current?.play?.();
+    } catch {
+      // no-op
+    }
+  };
+
+  const addBridgeTrackToQueue = async ({ requestId, track, username }) => {
+    if (!track?.videoId || !track?.title) {
+      return;
+    }
+
+    if (requestId && processedBridgeRequestRef.current === requestId) {
+      return;
+    }
+
+    if (requestId) {
+      processedBridgeRequestRef.current = requestId;
+    }
+
+    setIsAddingSong(true);
+    setError('');
+    setFeedback('');
+    setManualStartNotice('');
+
+    try {
+      const shouldShowManualStartNotice = !playerState.videoId && queue.length === 0;
+      const addedTrack = await addTrackToRoom({
+        videoId: track.videoId,
+        title: track.title,
+        artist: track.artist || '',
+        url: track.url || `https://www.youtube.com/watch?v=${track.videoId}`,
+        addedBy: username || currentUsername,
+      });
+
+      setFeedback(`Added "${addedTrack.title}"`);
+      if (shouldShowManualStartNotice) {
+        setManualStartNotice('Start the first song manually.');
+        if (manualStartNoticeTimeoutRef.current) {
+          window.clearTimeout(manualStartNoticeTimeoutRef.current);
+        }
+        manualStartNoticeTimeoutRef.current = window.setTimeout(() => {
+          setManualStartNotice('');
+          manualStartNoticeTimeoutRef.current = null;
+        }, 4200);
+      }
+    } catch {
+      setError('Failed to add the song from the extension.');
+    } finally {
+      setIsAddingSong(false);
+    }
+  };
+
   const addTrackToRoom = async ({ videoId, title, artist, url = '', addedBy = currentUsername }) => {
     if (!database || !roomRef) {
       throw new Error('Room is not ready.');
@@ -719,6 +822,131 @@ export default function Room() {
     return queueItem;
   };
 
+  useEffect(() => {
+    if (!bridgeTrack || !bridgeRequestId || !roomResolved || roomMissing || !currentUsername) {
+      return;
+    }
+
+    addBridgeTrackToQueue({
+      requestId: bridgeRequestId,
+      track: bridgeTrack,
+      username: bridgeUsername || currentUsername,
+    }).finally(() => {
+      navigate(`/room/${roomId}`, { replace: true });
+    });
+  }, [bridgeRequestId, bridgeTrack, bridgeUsername, currentUsername, navigate, roomId, roomMissing, roomResolved]);
+
+  useEffect(() => {
+    const handleBridgeQueueTrack = (event) => {
+      if (!roomResolved || roomMissing || !currentUsername) {
+        return;
+      }
+
+      const detail = event.detail || {};
+      addBridgeTrackToQueue({
+        requestId: detail.requestId || '',
+        track: detail.track || null,
+        username: detail.username || currentUsername,
+      });
+    };
+
+    const handleForcePlay = (event) => {
+      const requestId = event.detail?.requestId || '';
+      if (requestId && processedForcePlayRef.current === requestId) {
+        return;
+      }
+
+      if (requestId) {
+        processedForcePlayRef.current = requestId;
+      }
+
+      forcePlayCurrentTrack();
+      window.setTimeout(forcePlayCurrentTrack, 300);
+      window.setTimeout(forcePlayCurrentTrack, 900);
+    };
+
+    const handleLocalStateRequest = (event) => {
+      const requestId = event.detail?.requestId || '';
+      window.dispatchEvent(new CustomEvent('jamtube-extension-local-state-response', {
+        detail: {
+          requestId,
+          isMuted,
+        },
+      }));
+    };
+
+    const handleRoomControl = async (event) => {
+      const action = event.detail?.action || '';
+      const requestId = event.detail?.requestId || '';
+      const respond = (ok, error = '') => {
+        window.dispatchEvent(new CustomEvent('jamtube-extension-room-control-response', {
+          detail: {
+            requestId,
+            ok,
+            error,
+          },
+        }));
+      };
+
+      if (action === 'play') {
+        await handlePlay();
+        respond(true);
+        return;
+      }
+
+      if (action === 'pause') {
+        await handlePause();
+        respond(true);
+        return;
+      }
+
+      if (action === 'skip') {
+        await handleSkip();
+        respond(true);
+        return;
+      }
+
+      if (action === 'toggle-local-mute') {
+        handleToggleMute();
+        window.setTimeout(() => respond(true), 0);
+        return;
+      }
+
+      if (action === 'leave-room') {
+        const ok = await handleLeaveRoom({ skipConfirm: true });
+        respond(ok, ok ? '' : 'Failed to leave room.');
+        return;
+      }
+
+      if (action === 'end-room') {
+        const ok = await handleEndRoom({ skipConfirm: true });
+        respond(ok, ok ? '' : 'Failed to end room.');
+        return;
+      }
+
+      if (action === 'reorder') {
+        const sourceId = event.detail?.sourceId || '';
+        const targetId = event.detail?.targetId || '';
+        await handleReorderQueue(sourceId, targetId);
+        respond(true);
+        return;
+      }
+
+      respond(false, 'Unknown room action.');
+    };
+
+    window.addEventListener('jamtube-extension-queue-track', handleBridgeQueueTrack);
+    window.addEventListener('jamtube-extension-force-play', handleForcePlay);
+    window.addEventListener('jamtube-extension-request-local-state', handleLocalStateRequest);
+    window.addEventListener('jamtube-extension-room-control', handleRoomControl);
+    return () => {
+      window.removeEventListener('jamtube-extension-queue-track', handleBridgeQueueTrack);
+      window.removeEventListener('jamtube-extension-force-play', handleForcePlay);
+      window.removeEventListener('jamtube-extension-request-local-state', handleLocalStateRequest);
+      window.removeEventListener('jamtube-extension-room-control', handleRoomControl);
+    };
+  }, [currentUsername, isMuted, roomMissing, roomResolved, playerState.videoId]);
+
   const handleSelectSearchSong = async (song) => {
     if (!song?.videoId) {
       return;
@@ -727,6 +955,7 @@ export default function Room() {
     setIsAddingSong(true);
     setError('');
     setFeedback('');
+    setManualStartNotice('');
 
     try {
       const addedTrack = await addTrackToRoom({
@@ -764,6 +993,7 @@ export default function Room() {
     setIsAddingSong(true);
     setError('');
     setFeedback('');
+    setManualStartNotice('');
     setSearchError('');
 
     try {
@@ -816,10 +1046,12 @@ export default function Room() {
     setError('');
   };
 
-  const handleLeaveRoom = async () => {
-    const confirmed = window.confirm('Leave this room?');
-    if (!confirmed) {
-      return;
+  const handleLeaveRoom = async ({ skipConfirm = false } = {}) => {
+    if (!skipConfirm) {
+      const confirmed = window.confirm('Leave this room?');
+      if (!confirmed) {
+        return false;
+      }
     }
 
     try {
@@ -832,16 +1064,19 @@ export default function Room() {
     }
 
     navigate('/');
+    return true;
   };
 
-  const handleEndRoom = async () => {
+  const handleEndRoom = async ({ skipConfirm = false } = {}) => {
     if (!roomRef || endingRoom) {
-      return;
+      return false;
     }
 
-    const confirmed = window.confirm('End this room for everyone? This will delete the room and its queue.');
-    if (!confirmed) {
-      return;
+    if (!skipConfirm) {
+      const confirmed = window.confirm('End this room for everyone? This will delete the room and its queue.');
+      if (!confirmed) {
+        return false;
+      }
     }
 
     setEndingRoom(true);
@@ -853,9 +1088,11 @@ export default function Room() {
       rtdbWarmListenerRef.current = () => {};
       goOffline(database);
       navigate('/');
+      return true;
     } catch {
       setError('Failed to end the room.');
       setEndingRoom(false);
+      return false;
     }
   };
 
@@ -947,6 +1184,7 @@ export default function Room() {
 
       {renderFeedback()}
       {searchError ? <p className="error-text">{searchError}</p> : null}
+      {manualStartNotice ? <p className="muted-text">{manualStartNotice}</p> : null}
       {searchNotice ? <p className="muted-text">{searchNotice}</p> : null}
       {isSearching ? <p className="song-search-status">Searching YouTube...</p> : null}
     </div>
@@ -1069,7 +1307,7 @@ export default function Room() {
     );
   }
 
-  if (roomMissing) {
+  if (roomResolved && roomMissing) {
     return (
       <main className="page-shell">
         <section className="card">

@@ -137,6 +137,14 @@ export default function Player({ roomId, onPlayerApi, onVideoEnded, audioOnly = 
           videoId: nextState.videoId,
           startSeconds: desiredTime,
         });
+
+        window.setTimeout(() => {
+          try {
+            player.playVideo?.();
+          } catch {
+            // no-op
+          }
+        }, 120);
       } else {
         player.cueVideoById({
           videoId: nextState.videoId,
@@ -238,9 +246,20 @@ export default function Player({ roomId, onPlayerApi, onVideoEnded, audioOnly = 
             mute: () => playerRef.current?.mute?.(),
             unMute: () => playerRef.current?.unMute?.(),
             isMuted: () => Boolean(playerRef.current?.isMuted?.()),
+            play: () => playerRef.current?.playVideo?.(),
             syncToRoom: () => syncPlayer(playerStateRef.current),
           });
           syncPlayer(playerStateRef.current);
+
+          if (playerStateRef.current.videoId && playerStateRef.current.isPlaying) {
+            window.setTimeout(() => {
+              try {
+                playerRef.current?.playVideo?.();
+              } catch {
+                // no-op
+              }
+            }, 180);
+          }
         },
         onStateChange: (event) => {
           if (isRemoteUpdateRef.current) {

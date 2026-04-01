@@ -1,7 +1,7 @@
 import React from 'react';
 import { get, ref, serverTimestamp, set } from 'firebase/database';
-import { useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { database, firebaseConfigError, isFirebaseConfigured } from '../firebase';
 
 const ROOM_ID_LENGTH = 6;
@@ -23,23 +23,43 @@ function getOrCreateClientId() {
   return generatedId;
 }
 
-function createEmptyRoomPayload(hostClientId, hostName) {
-  return {
-    currentVideoId: '',
-    currentVideoTitle: '',
-    queue: {},
-    users: {},
-    createdAt: serverTimestamp(),
-    hostClientId,
-    hostName,
-    playerState: {
+function normalizeUsername(value) {
+  return value.trim().replace(/\s+/g, ' ').slice(0, 24);
+}
+
+function createInitialPlayerState(hostClientId, initialTrack) {
+  if (!initialTrack?.videoId) {
+    return {
       videoId: '',
       isPlaying: false,
       startedAt: null,
       seekOffset: 0,
       updatedBy: '',
       ended: false,
-    },
+    };
+  }
+
+  return {
+    videoId: initialTrack.videoId,
+    isPlaying: true,
+    startedAt: serverTimestamp(),
+    seekOffset: 0,
+    updatedBy: hostClientId,
+    ended: false,
+  };
+}
+
+function createRoomPayload(hostClientId, hostName, initialTrack = null) {
+  return {
+    currentVideoId: initialTrack?.videoId || '',
+    currentVideoTitle: initialTrack?.title || '',
+    currentVideoArtist: initialTrack?.artist || '',
+    queue: {},
+    users: {},
+    createdAt: serverTimestamp(),
+    hostClientId,
+    hostName,
+    playerState: createInitialPlayerState(hostClientId, initialTrack),
   };
 }
 
@@ -56,7 +76,7 @@ async function createUniqueRoom(databaseInstance, hostClientId, hostName) {
     const existingRoom = await get(roomRef);
 
     if (!existingRoom.exists()) {
-      await set(roomRef, createEmptyRoomPayload(hostClientId, hostName));
+      await set(roomRef, createRoomPayload(hostClientId, hostName));
       return roomId;
     }
   }
@@ -64,16 +84,14 @@ async function createUniqueRoom(databaseInstance, hostClientId, hostName) {
   throw new Error('Unable to generate a unique room ID.');
 }
 
-function normalizeUsername(value) {
-  return value.trim().replace(/\s+/g, ' ').slice(0, 24);
-}
-
 export default function Home() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const [username, setUsername] = useState(() => window.sessionStorage.getItem(USERNAME_STORAGE_KEY) || '');
   const [joinRoomId, setJoinRoomId] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const autoCreateTriggeredRef = useRef(false);
 
   const appError = useMemo(() => {
     if (!isFirebaseConfigured) {
@@ -83,24 +101,55 @@ export default function Home() {
     return error;
   }, [error]);
 
-  const persistUsername = () => {
+  const bridgeUsername = useMemo(() => normalizeUsername(searchParams.get('u') || ''), [searchParams]);
+
+  const initialTrack = useMemo(() => {
+    const videoId = searchParams.get('v')?.trim() || '';
+    const title = searchParams.get('t')?.trim() || '';
+
+    if (!videoId || !title) {
+      return null;
+    }
+
+    return {
+      videoId,
+      title,
+      artist: '',
+    };
+  }, [searchParams]);
+
+  const getHostUsername = ({ useDefaultName = false, preferredUsername = '' } = {}) => {
+    const normalizedPreferredUsername = normalizeUsername(preferredUsername);
+    if (normalizedPreferredUsername) {
+      window.sessionStorage.setItem(USERNAME_STORAGE_KEY, normalizedPreferredUsername);
+      setUsername(normalizedPreferredUsername);
+      return normalizedPreferredUsername;
+    }
+
     const normalizedUsername = normalizeUsername(username);
-    if (!normalizedUsername) {
+    if (normalizedUsername) {
+      window.sessionStorage.setItem(USERNAME_STORAGE_KEY, normalizedUsername);
+      return normalizedUsername;
+    }
+
+    if (!useDefaultName) {
       setError('Enter a username first.');
       return '';
     }
 
-    window.sessionStorage.setItem(USERNAME_STORAGE_KEY, normalizedUsername);
-    return normalizedUsername;
+    const fallbackUsername = 'Host';
+    window.sessionStorage.setItem(USERNAME_STORAGE_KEY, fallbackUsername);
+    setUsername(fallbackUsername);
+    return fallbackUsername;
   };
 
-  const handleCreateRoom = async () => {
+  const createRoomAndNavigate = async ({ initialTrack: nextInitialTrack = null, useDefaultName = false, preferredUsername = '' } = {}) => {
     if (!database) {
       setError(firebaseConfigError);
       return;
     }
 
-    const normalizedUsername = persistUsername();
+    const normalizedUsername = getHostUsername({ useDefaultName, preferredUsername });
     if (!normalizedUsername) {
       return;
     }
@@ -111,18 +160,33 @@ export default function Home() {
     try {
       const hostClientId = getOrCreateClientId();
       const roomId = await createUniqueRoom(database, hostClientId, normalizedUsername);
+
+      if (nextInitialTrack?.videoId && nextInitialTrack?.title) {
+        const roomUrl = new URL(`/room/${roomId}`, window.location.origin);
+        roomUrl.searchParams.set('addV', nextInitialTrack.videoId);
+        roomUrl.searchParams.set('addT', nextInitialTrack.title);
+        roomUrl.searchParams.set('u', normalizedUsername);
+        roomUrl.searchParams.set('req', `create-${Date.now()}`);
+        navigate(`${roomUrl.pathname}${roomUrl.search}`);
+        return;
+      }
+
       navigate(`/room/${roomId}`);
-    } catch (createError) {
+    } catch {
       setError('Failed to create room. Check your Firebase setup and try again.');
     } finally {
       setLoading(false);
     }
   };
 
+  const handleCreateRoom = async () => {
+    await createRoomAndNavigate();
+  };
+
   const handleJoinRoom = (event) => {
     event.preventDefault();
 
-    const normalizedUsername = persistUsername();
+    const normalizedUsername = getHostUsername();
     if (!normalizedUsername) {
       return;
     }
@@ -136,6 +200,28 @@ export default function Home() {
     setError('');
     navigate(`/room/${normalizedRoomId}`);
   };
+
+  useEffect(() => {
+    if (!bridgeUsername) {
+      return;
+    }
+
+    window.sessionStorage.setItem(USERNAME_STORAGE_KEY, bridgeUsername);
+    setUsername(bridgeUsername);
+  }, [bridgeUsername]);
+
+  useEffect(() => {
+    if (!initialTrack || autoCreateTriggeredRef.current) {
+      return;
+    }
+
+    autoCreateTriggeredRef.current = true;
+    createRoomAndNavigate({
+      initialTrack,
+      preferredUsername: bridgeUsername,
+      useDefaultName: true,
+    });
+  }, [bridgeUsername, initialTrack]);
 
   return (
     <main className="page-shell">
@@ -153,6 +239,14 @@ export default function Home() {
               <span className="hero-feature">Shared queue control</span>
               <span className="hero-feature">Private 6-digit room IDs</span>
             </div>
+            <a
+              className="support-cta"
+              href="https://buymeachai.ezee.li/akashhh"
+              target="_blank"
+              rel="noreferrer"
+            >
+              Buy Me a Chai
+            </a>
           </div>
 
           <aside className="card hero-side-panel">
@@ -209,3 +303,5 @@ export default function Home() {
     </main>
   );
 }
+
+
