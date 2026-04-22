@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react';
 
 export default function Queue({ items, onReorder, onRemove }) {
   const [dropTargetId, setDropTargetId] = useState(null);
+  const [draggedId, setDraggedId] = useState(null);
   const draggedIdRef = useRef(null);
 
   const moveItem = (sourceId, targetId) => {
@@ -36,10 +37,11 @@ export default function Queue({ items, onReorder, onRemove }) {
               <li
                 key={item.id}
                 data-queue-id={item.id}
-                className={`queue-item${dropTargetId === item.id ? ' queue-item-target' : ''}`}
+                className={`queue-item${dropTargetId === item.id ? ' queue-item-target' : ''}${draggedId === item.id ? ' queue-item-dragging' : ''}`}
                 draggable
                 onDragStart={() => {
                   draggedIdRef.current = item.id;
+                  setDraggedId(item.id);
                 }}
                 onDragOver={(event) => {
                   event.preventDefault();
@@ -51,14 +53,17 @@ export default function Queue({ items, onReorder, onRemove }) {
                   event.preventDefault();
                   moveItem(draggedIdRef.current, item.id);
                   draggedIdRef.current = null;
+                  setDraggedId(null);
                   setDropTargetId(null);
                 }}
                 onDragEnd={() => {
                   draggedIdRef.current = null;
+                  setDraggedId(null);
                   setDropTargetId(null);
                 }}
                 onTouchStart={() => {
                   draggedIdRef.current = item.id;
+                  setDraggedId(item.id);
                   setDropTargetId(item.id);
                 }}
                 onTouchMove={(event) => {
@@ -71,6 +76,7 @@ export default function Queue({ items, onReorder, onRemove }) {
                 onTouchEnd={() => {
                   moveItem(draggedIdRef.current, dropTargetId);
                   draggedIdRef.current = null;
+                  setDraggedId(null);
                   setDropTargetId(null);
                 }}
               >

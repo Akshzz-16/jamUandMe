@@ -10,6 +10,7 @@ import {
   runTransaction,
   serverTimestamp,
   set,
+  update,
 } from 'firebase/database';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
@@ -20,6 +21,17 @@ import { database, firebaseConfigError, isFirebaseConfigured } from '../firebase
 import { extractVideoId, fetchTrackMetadata, searchYouTubeTracks } from '../lib/youtube';
 
 const USERNAME_STORAGE_KEY = 'jamtube-username';
+const AVATAR_STORAGE_KEY = 'jamtube-avatar-seed';
+const AVATAR_STYLE_STORAGE_KEY = 'jamtube-avatar-style';
+const SHOW_AVATARS_STORAGE_KEY = 'jamtube-show-avatars';
+const DEFAULT_AVATAR_STYLE = 'adventurer';
+const AVATAR_STYLE_OPTIONS = [
+  { id: 'adventurer', label: 'Adventurer' },
+  { id: 'bottts-neutral', label: 'Bot' },
+  { id: 'fun-emoji', label: 'Emoji' },
+  { id: 'pixel-art', label: 'Pixel' },
+];
+const DICEBEAR_BASE_URL = 'https://api.dicebear.com/9.x';
 
 function sortQueue(queueMap) {
   return Object.entries(queueMap || {})
@@ -100,6 +112,56 @@ function getOrCreateClientId() {
   return generatedId;
 }
 
+function createAvatarSeed() {
+  if (typeof crypto?.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+
+  return `avatar-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function getOrCreateAvatarSeed() {
+  const existingSeed = window.sessionStorage.getItem(AVATAR_STORAGE_KEY);
+  if (existingSeed) {
+    return existingSeed;
+  }
+
+  const avatarSeed = createAvatarSeed();
+  window.sessionStorage.setItem(AVATAR_STORAGE_KEY, avatarSeed);
+  return avatarSeed;
+}
+
+function getRandomAvatarStyle() {
+  const randomIndex = Math.floor(Math.random() * AVATAR_STYLE_OPTIONS.length);
+  return AVATAR_STYLE_OPTIONS[randomIndex]?.id || DEFAULT_AVATAR_STYLE;
+}
+
+function getOrCreateAvatarStyle() {
+  const existingStyle = window.sessionStorage.getItem(AVATAR_STYLE_STORAGE_KEY);
+  if (existingStyle) {
+    return existingStyle;
+  }
+
+  const avatarStyle = getRandomAvatarStyle();
+  window.sessionStorage.setItem(AVATAR_STYLE_STORAGE_KEY, avatarStyle);
+  return avatarStyle;
+}
+
+function buildDiceBearAvatarUrl(styleValue, seedValue) {
+  const normalizedStyle = String(styleValue || '').trim() || DEFAULT_AVATAR_STYLE;
+  const normalizedSeed = String(seedValue || '').trim() || 'jamtube-avatar';
+  return `${DICEBEAR_BASE_URL}/${encodeURIComponent(normalizedStyle)}/svg?seed=${encodeURIComponent(normalizedSeed)}&backgroundType=gradientLinear`;
+}
+
+function getInitialShowAvatars() {
+  if (typeof window === 'undefined') {
+    return true;
+  }
+
+  const storedValue = window.localStorage.getItem(SHOW_AVATARS_STORAGE_KEY);
+  return storedValue !== 'false';
+}
+
 function createPlayerState(videoId = '', isPlaying = false, seekOffset = 0, updatedBy = '', startedAt = null, ended = false) {
   return {
     videoId,
@@ -140,11 +202,27 @@ function reorderQueueItems(queueItems, sourceId, targetId) {
   return nextQueue;
 }
 
-function extractListenerNames(usersMap) {
+function extractListenerUsers(usersMap) {
   return Object.values(usersMap || {})
-    .map((user) => user?.name?.trim())
+    .map((user) => {
+      const name = user?.name?.trim();
+      if (!name) {
+        return null;
+      }
+
+      const avatarSeed = String(user?.avatarSeed || user?.avatarId || user?.clientId || name).trim();
+      const avatarStyle = String(user?.avatarStyle || DEFAULT_AVATAR_STYLE).trim() || DEFAULT_AVATAR_STYLE;
+
+      return {
+        name,
+        clientId: String(user?.clientId || '').trim(),
+        avatarSeed,
+        avatarStyle,
+        avatarUrl: buildDiceBearAvatarUrl(avatarStyle, avatarSeed),
+      };
+    })
     .filter(Boolean)
-    .sort((left, right) => left.localeCompare(right));
+    .sort((left, right) => left.name.localeCompare(right.name));
 }
 
 function normalizeUsername(value) {
@@ -160,8 +238,10 @@ export default function Room() {
   const [currentVideoArtist, setCurrentVideoArtist] = useState('');
   const [queue, setQueue] = useState([]);
   const [userCount, setUserCount] = useState(0);
-  const [listenerNames, setListenerNames] = useState([]);
+  const [listenerUsers, setListenerUsers] = useState([]);
   const [showListenerList, setShowListenerList] = useState(false);
+  const [shouldRenderListenerDropdown, setShouldRenderListenerDropdown] = useState(false);
+  const [isListenerDropdownVisible, setIsListenerDropdownVisible] = useState(false);
   const [roomHostClientId, setRoomHostClientId] = useState('');
   const [usernameInput, setUsernameInput] = useState(() => (window.sessionStorage.getItem(USERNAME_STORAGE_KEY) || '').trim());
   const [feedbackFading, setFeedbackFading] = useState(false);
@@ -182,6 +262,9 @@ export default function Room() {
   const [endingRoom, setEndingRoom] = useState(false);
   const [roomLinkCopied, setRoomLinkCopied] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
+  const [showAvatars, setShowAvatars] = useState(() => getInitialShowAvatars());
+  const [currentAvatarSeed, setCurrentAvatarSeed] = useState(() => (typeof window === 'undefined' ? 'server-avatar' : getOrCreateAvatarSeed()));
+  const [currentAvatarStyle, setCurrentAvatarStyle] = useState(() => (typeof window === 'undefined' ? DEFAULT_AVATAR_STYLE : getOrCreateAvatarStyle()));
   const [currentUsername, setCurrentUsername] = useState(() => (window.sessionStorage.getItem(USERNAME_STORAGE_KEY) || '').trim());
   const presenceRef = useRef(null);
   const playerApiRef = useRef(null);
@@ -193,6 +276,7 @@ export default function Room() {
   const feedbackFadeTimeoutRef = useRef(null);
   const feedbackCollapseTimeoutRef = useRef(null);
   const searchDropdownTimeoutRef = useRef(null);
+  const listenerDropdownTimeoutRef = useRef(null);
   const roomLinkCopiedTimeoutRef = useRef(null);
   const manualStartNoticeTimeoutRef = useRef(null);
   const processedBridgeRequestRef = useRef('');
@@ -207,6 +291,13 @@ export default function Room() {
   }, [roomId]);
 
   const queueTitles = useMemo(() => queue.map((item) => item.title).filter(Boolean), [queue]);
+  const currentUserAvatarUrl = useMemo(() => {
+    const matchingUser = listenerUsers.find((user) => user.clientId === clientIdRef.current);
+    return buildDiceBearAvatarUrl(
+      matchingUser?.avatarStyle || currentAvatarStyle,
+      matchingUser?.avatarSeed || currentAvatarSeed || `${clientIdRef.current}:${currentUsername}`,
+    );
+  }, [currentAvatarSeed, currentAvatarStyle, currentUsername, listenerUsers]);
   const bridgeUsername = useMemo(() => normalizeUsername(searchParams.get('u') || ''), [searchParams]);
   const bridgeTrack = useMemo(() => {
     const videoId = searchParams.get('addV')?.trim() || '';
@@ -292,6 +383,10 @@ export default function Room() {
   }, []);
 
   useEffect(() => {
+    window.localStorage.setItem(SHOW_AVATARS_STORAGE_KEY, String(showAvatars));
+  }, [showAvatars]);
+
+  useEffect(() => {
     if (!bridgeUsername || bridgeUsername === currentUsername) {
       return;
     }
@@ -333,6 +428,36 @@ export default function Room() {
   }, [showSearchDropdown, shouldRenderSearchDropdown]);
 
   useEffect(() => {
+    if (listenerDropdownTimeoutRef.current) {
+      window.clearTimeout(listenerDropdownTimeoutRef.current);
+      listenerDropdownTimeoutRef.current = null;
+    }
+
+    if (showListenerList) {
+      setShouldRenderListenerDropdown(true);
+      window.requestAnimationFrame(() => {
+        setIsListenerDropdownVisible(true);
+      });
+      return undefined;
+    }
+
+    setIsListenerDropdownVisible(false);
+    if (shouldRenderListenerDropdown) {
+      listenerDropdownTimeoutRef.current = window.setTimeout(() => {
+        setShouldRenderListenerDropdown(false);
+        listenerDropdownTimeoutRef.current = null;
+      }, 180);
+    }
+
+    return () => {
+      if (listenerDropdownTimeoutRef.current) {
+        window.clearTimeout(listenerDropdownTimeoutRef.current);
+        listenerDropdownTimeoutRef.current = null;
+      }
+    };
+  }, [showListenerList, shouldRenderListenerDropdown]);
+
+  useEffect(() => {
     const handleClickOutside = (event) => {
       if (!listenerPanelRef.current?.contains(event.target)) {
         setShowListenerList(false);
@@ -368,7 +493,7 @@ export default function Room() {
         setCurrentVideoArtist('');
         setQueue([]);
         setUserCount(0);
-        setListenerNames([]);
+        setListenerUsers([]);
         return;
       }
 
@@ -378,9 +503,9 @@ export default function Room() {
       setCurrentVideoTitle(value.currentVideoTitle || '');
       setCurrentVideoArtist(value.currentVideoArtist || '');
       setQueue(sortQueue(value.queue));
-      const names = extractListenerNames(value.users);
-      setListenerNames(names);
-      setUserCount(names.length);
+      const users = extractListenerUsers(value.users);
+      setListenerUsers(users);
+      setUserCount(users.length);
       setRoomHostClientId(value.hostClientId || '');
     });
 
@@ -418,6 +543,8 @@ export default function Room() {
           joinedAt: Date.now(),
           name: currentUsername,
           clientId: clientIdRef.current,
+          avatarSeed: currentAvatarSeed,
+          avatarStyle: currentAvatarStyle,
         });
       } catch {
         setError('Failed to register room presence.');
@@ -433,6 +560,21 @@ export default function Room() {
       }
     };
   }, [currentUsername, roomId, roomMissing, roomRef, roomResolved]);
+
+  useEffect(() => {
+    if (!presenceRef.current || !currentUsername) {
+      return;
+    }
+
+    update(presenceRef.current, {
+      name: currentUsername,
+      clientId: clientIdRef.current,
+      avatarSeed: currentAvatarSeed,
+      avatarStyle: currentAvatarStyle,
+    }).catch(() => {
+      setError('Failed to update avatar.');
+    });
+  }, [currentAvatarSeed, currentAvatarStyle, currentUsername]);
 
   useEffect(() => {
     if (!roomRef || !database || !roomResolved || roomMissing) {
@@ -1112,15 +1254,25 @@ export default function Room() {
       <button type="button" className="listener-toggle" onClick={() => setShowListenerList((current) => !current)}>
         {userCount} listener{userCount === 1 ? '' : 's'}
       </button>
-      {showListenerList ? (
-        <div className="listener-dropdown">
-          {listenerNames.length === 0 ? (
+      {shouldRenderListenerDropdown ? (
+        <div className={`listener-dropdown${isListenerDropdownVisible ? ' listener-dropdown-visible' : ''}`}>
+          {listenerUsers.length === 0 ? (
             <p className="listener-empty">No listeners connected.</p>
           ) : (
             <ul className="listener-list">
-              {listenerNames.map((name) => (
-                <li key={name} className="listener-item">{name}</li>
-              ))}
+              {listenerUsers.map((user) => {
+                const isCurrentUser = user.clientId === clientIdRef.current;
+
+                return (
+                  <li key={user.clientId || user.name} className={`listener-item${showAvatars ? ' listener-item-avatars-visible' : ''}`}>
+                    <span className={`listener-avatar-slot${showAvatars ? ' listener-avatar-slot-visible' : ''}`} aria-hidden="true">
+                      <img className="listener-avatar" src={user.avatarUrl} alt="" loading="lazy" decoding="async" />
+                    </span>
+                    <span className="listener-name">{user.name}</span>
+                    {isCurrentUser ? <span className="listener-badge">You</span> : null}
+                  </li>
+                );
+              })}
             </ul>
           )}
         </div>
@@ -1154,6 +1306,7 @@ export default function Room() {
       )}
     </div>
   );
+
 
   const renderAddSongPanel = () => (
     <div className="card surface-section add-song-panel">
@@ -1229,8 +1382,26 @@ export default function Room() {
             <p className="eyebrow">Listening Room</p>
             <h1>{roomId}</h1>
             <div className="room-id-line">
-              <span className="status-pill">{currentUsername}</span>
+              <span className={`status-pill status-pill-user${showAvatars ? ' status-pill-user-avatars-visible' : ''}`}>
+                <span className={`status-pill-avatar-slot${showAvatars ? ' status-pill-avatar-slot-visible' : ''}`} aria-hidden="true">
+                  <img className="status-pill-avatar" src={currentUserAvatarUrl} alt="" loading="lazy" decoding="async" />
+                </span>
+                <span>{currentUsername}</span>
+              </span>
               {renderListenerToggle()}
+              <button
+                type="button"
+                className="avatar-visibility-toggle"
+                onClick={() => setShowAvatars((current) => !current)}
+                role="switch"
+                aria-checked={showAvatars}
+                aria-label={showAvatars ? 'Turn avatars off' : 'Turn avatars on'}
+              >
+                <span className="avatar-visibility-label">Avatars</span>
+                <span className={`avatar-visibility-switch${showAvatars ? ' avatar-visibility-switch-on' : ''}`} aria-hidden="true">
+                  <span className="avatar-visibility-thumb" />
+                </span>
+              </button>
             </div>
           </div>
           <div className="room-header-actions">
@@ -1280,7 +1451,7 @@ export default function Room() {
     </div>
   );
 
-    if (!isFirebaseConfigured) {
+  if (!isFirebaseConfigured) {
     return (
       <main className="page-shell">
         <section className="card">
@@ -1354,5 +1525,3 @@ export default function Room() {
     </main>
   );
 }
-
-

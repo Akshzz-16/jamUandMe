@@ -8,6 +8,15 @@ const ROOM_ID_LENGTH = 6;
 const ROOM_ID_ATTEMPTS = 12;
 const USERNAME_STORAGE_KEY = 'jamtube-username';
 const CLIENT_ID_STORAGE_KEY = 'jamtube-client-id';
+const AVATAR_STORAGE_KEY = 'jamtube-avatar-seed';
+const AVATAR_STYLE_STORAGE_KEY = 'jamtube-avatar-style';
+const AVATAR_STYLE_OPTIONS = [
+  { id: 'adventurer', label: 'Adventurer' },
+  { id: 'bottts-neutral', label: 'Bot' },
+  { id: 'fun-emoji', label: 'Emoji' },
+  { id: 'pixel-art', label: 'Pixel' },
+];
+const DICEBEAR_BASE_URL = 'https://api.dicebear.com/9.x';
 
 function getOrCreateClientId() {
   const existingId = window.sessionStorage.getItem(CLIENT_ID_STORAGE_KEY);
@@ -25,6 +34,47 @@ function getOrCreateClientId() {
 
 function normalizeUsername(value) {
   return value.trim().replace(/\s+/g, ' ').slice(0, 24);
+}
+
+function createAvatarSeed() {
+  if (typeof crypto?.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+
+  return `avatar-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function getRandomAvatarStyle() {
+  const randomIndex = Math.floor(Math.random() * AVATAR_STYLE_OPTIONS.length);
+  return AVATAR_STYLE_OPTIONS[randomIndex]?.id || AVATAR_STYLE_OPTIONS[0].id;
+}
+
+function getOrCreateAvatarSeed() {
+  const existingSeed = window.sessionStorage.getItem(AVATAR_STORAGE_KEY);
+  if (existingSeed) {
+    return existingSeed;
+  }
+
+  const avatarSeed = createAvatarSeed();
+  window.sessionStorage.setItem(AVATAR_STORAGE_KEY, avatarSeed);
+  return avatarSeed;
+}
+
+function getOrCreateAvatarStyle() {
+  const existingStyle = window.sessionStorage.getItem(AVATAR_STYLE_STORAGE_KEY);
+  if (existingStyle) {
+    return existingStyle;
+  }
+
+  const avatarStyle = getRandomAvatarStyle();
+  window.sessionStorage.setItem(AVATAR_STYLE_STORAGE_KEY, avatarStyle);
+  return avatarStyle;
+}
+
+function buildDiceBearAvatarUrl(styleValue, seedValue) {
+  const normalizedStyle = String(styleValue || '').trim() || getRandomAvatarStyle();
+  const normalizedSeed = String(seedValue || '').trim() || 'jamtube-avatar';
+  return `${DICEBEAR_BASE_URL}/${encodeURIComponent(normalizedStyle)}/svg?seed=${encodeURIComponent(normalizedSeed)}&backgroundType=gradientLinear`;
 }
 
 function createInitialPlayerState(hostClientId, initialTrack) {
@@ -91,6 +141,8 @@ export default function Home() {
   const [joinRoomId, setJoinRoomId] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [currentAvatarSeed, setCurrentAvatarSeed] = useState(() => getOrCreateAvatarSeed());
+  const [currentAvatarStyle, setCurrentAvatarStyle] = useState(() => getOrCreateAvatarStyle());
   const autoCreateTriggeredRef = useRef(false);
 
   const appError = useMemo(() => {
@@ -102,6 +154,10 @@ export default function Home() {
   }, [error]);
 
   const bridgeUsername = useMemo(() => normalizeUsername(searchParams.get('u') || ''), [searchParams]);
+  const currentAvatarUrl = useMemo(
+    () => buildDiceBearAvatarUrl(currentAvatarStyle, currentAvatarSeed),
+    [currentAvatarSeed, currentAvatarStyle],
+  );
 
   const initialTrack = useMemo(() => {
     const videoId = searchParams.get('v')?.trim() || '';
@@ -183,6 +239,58 @@ export default function Home() {
     await createRoomAndNavigate();
   };
 
+  const handleSelectAvatarStyle = (styleId) => {
+    window.sessionStorage.setItem(AVATAR_STYLE_STORAGE_KEY, styleId);
+    setCurrentAvatarStyle(styleId);
+  };
+
+  const handleShuffleAvatar = () => {
+    const nextAvatarSeed = createAvatarSeed();
+    const nextAvatarStyle = getRandomAvatarStyle();
+    window.sessionStorage.setItem(AVATAR_STORAGE_KEY, nextAvatarSeed);
+    window.sessionStorage.setItem(AVATAR_STYLE_STORAGE_KEY, nextAvatarStyle);
+    setCurrentAvatarSeed(nextAvatarSeed);
+    setCurrentAvatarStyle(nextAvatarStyle);
+  };
+
+  const renderAvatarPicker = () => (
+    <div className="avatar-picker">
+      <div className="avatar-picker-header">
+        <div className="avatar-picker-preview">
+          <img className="avatar-picker-image" src={currentAvatarUrl} alt="" loading="lazy" decoding="async" aria-hidden="true" />
+          <div>
+            <p className="eyebrow">Your avatar</p>
+            <p className="muted-text">Pick one here. If you ignore it, JamTube keeps the random one.</p>
+          </div>
+        </div>
+        <button type="button" className="secondary-button avatar-reroll-button" onClick={handleShuffleAvatar}>
+          Shuffle
+        </button>
+      </div>
+      <div className="avatar-style-grid">
+        {AVATAR_STYLE_OPTIONS.map((style) => (
+          <button
+            key={style.id}
+            type="button"
+            className={`avatar-style-option${currentAvatarStyle === style.id ? ' avatar-style-option-active' : ''}`}
+            onClick={() => handleSelectAvatarStyle(style.id)}
+            aria-pressed={currentAvatarStyle === style.id}
+          >
+            <img
+              className="avatar-style-image"
+              src={buildDiceBearAvatarUrl(style.id, currentAvatarSeed)}
+              alt=""
+              loading="lazy"
+              decoding="async"
+              aria-hidden="true"
+            />
+            <span>{style.label}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+
   const handleJoinRoom = (event) => {
     event.preventDefault();
 
@@ -257,6 +365,8 @@ export default function Home() {
               </div>
 
               <div className="home-actions">
+                {renderAvatarPicker()}
+
                 <input
                   type="text"
                   maxLength={24}
