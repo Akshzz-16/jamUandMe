@@ -1,4 +1,4 @@
-# JamTube
+# Contribute to JamTube
 
 Free collaborative listening rooms powered by React, Firebase Realtime Database, and the YouTube IFrame Player API.
 
